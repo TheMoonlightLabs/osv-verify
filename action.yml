@@ -1,0 +1,25 @@
+name: "osv-verify Supply-Chain Audit"
+description: "Run real-time OSV.dev CVE & supply-chain checks on your packages in CI"
+inputs:
+  ecosystem:
+    description: "Package ecosystem (npm, PyPI, Go, crates.io)"
+    required: true
+    default: "npm"
+  package:
+    description: "Package name"
+    required: true
+  version:
+    description: "Package version (optional)"
+    required: false
+    default: ""
+runs:
+  using: "composite"
+  steps:
+    - name: Setup Node 22
+      uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - name: Run osv-verify
+      shell: bash
+      run: |
+        node "${{ github.action_path }}/verify.mjs" "${{ inputs.ecosystem }}" "${{ inputs.package }}" "${{ inputs.version }}"
