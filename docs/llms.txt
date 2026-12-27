@@ -1,0 +1,13 @@
+# osv-verify
+
+> Real-time OSV.dev CVE & software supply-chain verifier: zero-signup browser UI, Node.js 22 CLI, and 1-line GitHub Action (`uses: TheMoonlightLabs/osv-verify@master`).
+
+## Primary Links
+- Live Web Verifier: https://themoonlightlabs.github.io/osv-verify/
+- GitHub Repository: https://github.com/TheMoonlightLabs/osv-verify
+- GitHub Action: `uses: TheMoonlightLabs/osv-verify@master`
+
+## Capabilities
+- Queries live OSV.dev vulnerability records for npm, PyPI, Cargo, Go, and Maven packages.
+- Zero-signup browser UI for instant package/version CVE lookup.
+- 1-line GitHub Action for automated CI/CD supply-chain vulnerability gating.
