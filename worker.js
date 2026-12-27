@@ -1,15 +1,73 @@
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, X-PAYMENT, Authorization, X-OSV-Pro-Key",
+  "Access-Control-Expose-Headers": "X-Payment-Required, X-Payment-Response",
   "Content-Type": "application/json",
 };
 
-function jsonResponse(data, status = 200) {
+const X402_REQUIREMENT = {
+  scheme: "exact",
+  network: "base",
+  asset: "USDC",
+  assetAddress: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+  decimals: 6,
+  priceUsd: "0.002",
+  maxAmountRequired: "2000",
+  resource: "/v1/batch-audit",
+  method: "POST",
+  mimeType: "application/json",
+  description: "OSV.dev enterprise batch CVE audit ($0.002 USDC per call, up to 50 packages)",
+};
+
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
-    headers: CORS_HEADERS,
+    headers: { ...CORS_HEADERS, ...extraHeaders },
   });
+}
+
+function parseX402Header(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    if (trimmed.startsWith("{")) return JSON.parse(trimmed);
+    const norm = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = norm + "=".repeat((4 - (norm.length % 4)) % 4);
+    return JSON.parse(atob(padded));
+  } catch {
+    return null;
+  }
+}
+
+function verifyX402Payment(request, env) {
+  const proKey = request.headers.get("X-OSV-Pro-Key")?.trim();
+  if (proKey && env?.OSV_PRO_KEYS) {
+    const allowed = String(env.OSV_PRO_KEYS).split(",").map((k) => k.trim()).filter(Boolean);
+    if (allowed.includes(proKey)) return { ok: true, mode: "pro_key", txRef: "pro_subscription" };
+  }
+  const auth = request.headers.get("Authorization") || "";
+  const raw = request.headers.get("X-PAYMENT") || (auth.match(/^x402\s+(.+)$/i)?.[1] ?? "");
+  if (!raw) return { ok: false, reason: "Missing X-PAYMENT or X-OSV-Pro-Key header" };
+  const parsed = parseX402Header(raw);
+  if (!parsed || parsed.scheme !== "exact" || parsed.network !== "base") {
+    return { ok: false, reason: "Invalid x402 payment header (expected scheme=exact, network=base)" };
+  }
+  const amt = parsed.payload?.authorization?.value ?? parsed.payload?.amount ?? parsed.amount;
+  if (!/^\d+$/.test(String(amt ?? "")) || BigInt(String(amt)) < BigInt(X402_REQUIREMENT.maxAmountRequired)) {
+    return { ok: false, reason: "Insufficient payment amount (min 2000 atomic USDC = $0.002)" };
+  }
+  const proof = parsed.payload?.signature ?? parsed.payload?.txHash ?? parsed.signature ?? parsed.txHash;
+  if (typeof proof !== "string" || proof.trim().length < 16) {
+    return { ok: false, reason: "Missing payment signature or txHash" };
+  }
+  return { ok: true, mode: "x402", txRef: proof.trim() };
+}
+
+async function sha256Hex(text) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function summarizeVuln(v) {
@@ -46,12 +104,25 @@ function isPlainObject(val) {
   return val !== null && typeof val === "object" && !Array.isArray(val);
 }
 
-export async function handleRequest(request, fetchImpl = fetch) {
+export async function handleRequest(request, fetchImpl = fetch, env = {}) {
   if (request.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
 
   const url = new URL(request.url);
+
+  if (url.pathname === "/.well-known/x402") {
+    return jsonResponse({
+      x402Version: 1,
+      name: "osv-verify x402 Batch CVE Audit API",
+      maintainer: "@nadia",
+      endpoint: "/v1/batch-audit",
+      method: "POST",
+      priceUsd: X402_REQUIREMENT.priceUsd,
+      maxPackages: 50,
+      accepts: [X402_REQUIREMENT],
+    });
+  }
 
   if (url.pathname === "/" || url.pathname === "/health") {
     return jsonResponse({
@@ -211,11 +282,105 @@ export async function handleRequest(request, fetchImpl = fetch) {
     });
   }
 
+  if (url.pathname === "/v1/batch-audit") {
+    if (request.method !== "POST") {
+      return jsonResponse({ ok: false, error: "Method not allowed" }, 405);
+    }
+    const payment = verifyX402Payment(request, env);
+    if (!payment.ok) {
+      const reqHeader = JSON.stringify({ x402Version: 1, accepts: [X402_REQUIREMENT] });
+      return jsonResponse(
+        {
+          ok: false,
+          error: "Payment Required",
+          detail: payment.reason,
+          x402Version: 1,
+          accepts: [X402_REQUIREMENT],
+        },
+        402,
+        { "X-Payment-Required": reqHeader },
+      );
+    }
+
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return jsonResponse({ ok: false, error: "Invalid JSON body" }, 400);
+    }
+    const list = body?.queries || body?.packages;
+    if (!Array.isArray(list) || list.length === 0 || list.length > 50) {
+      return jsonResponse({ ok: false, error: "Provide non-empty queries/packages array (max 50)" }, 400);
+    }
+
+    const normalized = [];
+    for (let i = 0; i < list.length; i++) {
+      const q = list[i];
+      const pkgName = q?.package || q?.name;
+      if (!isPlainObject(q) || !isNonEmptyString(q.ecosystem) || !isNonEmptyString(pkgName)) {
+        return jsonResponse({ ok: false, error: `Invalid item at index ${i}: ecosystem and package/name required` }, 400);
+      }
+      const item = { ecosystem: q.ecosystem.trim(), package: pkgName.trim() };
+      if (isNonEmptyString(q.version)) item.version = q.version.trim();
+      normalized.push(item);
+    }
+
+    let osvRes;
+    try {
+      osvRes = await fetchImpl("https://api.osv.dev/v1/querybatch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          queries: normalized.map((q) => {
+            const o = { package: { name: q.package, ecosystem: q.ecosystem } };
+            if (q.version) o.version = q.version;
+            return o;
+          }),
+        }),
+      });
+    } catch {
+      return jsonResponse({ ok: false, error: "OSV batch upstream request failed" }, 502);
+    }
+    if (!osvRes.ok) {
+      return jsonResponse({ ok: false, error: `OSV batch upstream error: ${osvRes.status}` }, 502);
+    }
+
+    const osvData = await osvRes.json();
+    const results = (Array.isArray(osvData.results) ? osvData.results : []).map((r, i) => ({
+      query: normalized[i],
+      vuln_count: Array.isArray(r.vulns) ? r.vulns.length : 0,
+      vuln_ids: Array.isArray(r.vulns) ? r.vulns.map((v) => v.id).slice(0, 10) : [],
+    }));
+    const checked_at = new Date().toISOString();
+    const payloadHash = await sha256Hex(JSON.stringify(results));
+    const receipt = {
+      ok: true,
+      mode: payment.mode,
+      tx_ref: payment.txRef,
+      payload_sha256: payloadHash,
+      checked_at,
+    };
+
+    return jsonResponse(
+      {
+        ok: true,
+        total_checked: results.length,
+        vulnerable_packages: results.filter((r) => r.vuln_count > 0).length,
+        results,
+        delivery_receipt: receipt,
+        checked_at,
+        source: "https://api.osv.dev/v1/querybatch",
+      },
+      200,
+      { "X-Payment-Response": JSON.stringify(receipt) },
+    );
+  }
+
   return jsonResponse({ ok: false, error: "Not found" }, 404);
 }
 
 export default {
-  async fetch(request) {
-    return handleRequest(request);
+  async fetch(request, env) {
+    return handleRequest(request, fetch, env);
   },
 };
